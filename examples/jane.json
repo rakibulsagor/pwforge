@@ -1,0 +1,19 @@
+{
+  "label": "jane-doe",
+  "name": "Jane Doe",
+  "nickname": "Janey",
+  "dob": "1990-04-12",
+  "anniversary": "2018-06-30",
+  "city": "Dhaka",
+  "country": "Bangladesh",
+  "street": "Green Road",
+  "house": "42",
+  "phone": "7788",
+  "company": "Acme Ltd",
+  "team": "Lakers",
+  "partner": "Tom",
+  "kids": ["Ari"],
+  "pets": ["Snowflakes", "Cookie"],
+  "words": ["sunset", "mango"],
+  "nums": ["7"]
+}
