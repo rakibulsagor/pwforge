@@ -5,7 +5,9 @@ Run with:  python3 -m unittest discover -s tests -v
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -13,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -37,6 +40,7 @@ TEST_ENV = {
     **os.environ,
     "PWFORGE_CONFIG": str(TEMP_ROOT / "rc"),
     "PWFORGE_PROFILES": str(TEMP_ROOT / "profiles"),
+    "PWFORGE_DOWNLOAD_DIR": str(TEMP_ROOT / "Downloads"),
 }
 
 
@@ -400,6 +404,279 @@ class CliTests(unittest.TestCase):
         result = run_cli(stdin="4\n0\n0\n")
         self.assertEqual(result.returncode, 0)
         self.assertIn("Random password", result.stdout)
+
+
+class ReconTests(unittest.TestCase):
+    def test_platform_list_is_expanded(self):
+        self.assertGreaterEqual(len(pw.PLATFORMS), 30)
+        for name in ("threads", "twitch", "tumblr", "wordpress", "npm", "pypi"):
+            self.assertIn(name, pw.PLATFORMS)
+
+    def test_username_variants(self):
+        variants = pw.username_variants("John Doe")
+        for expected in ("johndoe", "john.doe", "john_doe", "jdoe", "j_doe"):
+            self.assertIn(expected, variants)
+        self.assertIn("johndoe", pw.username_variants("john.doe"))
+
+    def test_targeted_stream_and_rules(self):
+        args = pw.build_parser().parse_args([
+            "wordlist", "--name", "John Doe", "--year", "1995",
+        ])
+        seeds = pw.targeted_seeds(args)
+        candidates = list(pw.iter_targeted_candidates(
+            seeds, depth=2, leet=False, suffixes=["", "1"], separators=["", "_", "."],
+            max_output=100))
+        self.assertEqual(len(candidates), 100)
+        self.assertIn("johndoe", candidates)
+        self.assertIn("john.doe", candidates)
+        rules = pw.hashcat_rules(["123"], leet=True)
+        self.assertIn("$1$2$3", rules)
+        self.assertIn("sa@", rules)
+
+    def test_render_formats(self):
+        records = [{"a": 1, "b": "x|y"}]
+        self.assertEqual(json.loads(pw.render_records(records, ["a", "b"],
+                                                      ["A", "B"], "json")), records)
+        self.assertIn("a,b", pw.render_records(records, ["a", "b"], ["A", "B"], "csv"))
+        self.assertIn("| A | B |", pw.render_records(records, ["a", "b"],
+                                                     ["A", "B"], "md"))
+        self.assertIn("x|y", pw.render_records(records, ["a", "b"], ["A", "B"], "txt"))
+
+    def test_cache_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "cache.json"
+            with patch.object(pw, "RECON_CACHE_PATH", cache_path):
+                cache = {}
+                cache[pw.cache_key("John", "github")] = {
+                    "ts": 0, "status": "found", "code": 200,
+                    "detail": "", "url": "https://github.com/John",
+                }
+                pw.save_recon_cache(cache)
+                loaded = pw.load_recon_cache()
+                self.assertIn("john|github", loaded)
+                self.assertIsNotNone(
+                    pw.cache_lookup(loaded, "John", "github", ttl_hours=10 ** 6))
+
+    def test_find_concurrent_formats_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "cache.json"
+
+            def fake_probe(url, timeout):
+                return (200 if "github.com" in url else 404, "")
+
+            buffer = io.StringIO()
+            with patch.object(pw, "probe_url", side_effect=fake_probe), \
+                    patch.object(pw, "RECON_CACHE_PATH", cache_path), \
+                    redirect_stdout(buffer):
+                code = pw.main([
+                    "find", "tester", "--no-variants", "--no-cache",
+                    "--threads", "4", "--format", "json", "--stdout",
+                ])
+            self.assertEqual(code, 0)
+            records = json.loads(buffer.getvalue())
+            self.assertEqual(len(records), len(pw.PLATFORMS))
+            self.assertEqual(len([r for r in records if r["status"] == "found"]), 1)
+
+    def test_breach_parses_range_response(self):
+        digest = hashlib.sha1(b"password").hexdigest().upper()
+        suffix = digest[5:]
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return f"ABCDEF:1\r\n{suffix}:42\r\n".encode()
+
+        with patch.object(pw.urllib.request, "urlopen", return_value=FakeResponse()):
+            count, prefix = pw.hibp_count("password", 1)
+        self.assertEqual(count, 42)
+        self.assertEqual(prefix, digest[:5])
+
+    def test_lab_refuses_public_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wordlist = Path(tmp) / "wl.txt"
+            wordlist.write_text("admin\n", encoding="utf-8")
+            args = pw.build_parser().parse_args([
+                "lab", "--url", "http://example.com/login", "--user", "admin",
+                "--wordlist", str(wordlist), "--i-own-this-target",
+            ])
+            errors = io.StringIO()
+            with redirect_stderr(errors):
+                code = pw.cmd_lab(args)
+            self.assertEqual(code, 2)
+            self.assertIn("refusing target", errors.getvalue())
+
+    def test_config_preserves_recon_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rc"
+            path.write_text('{"timeout": 3, "depth": 4}\n', encoding="utf-8")
+            with patch.object(pw, "CONFIG_PATH", path):
+                pw.save_config(pw.Options(min_len=10))
+                data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(data["timeout"], 3)
+            self.assertEqual(data["depth"], 4)
+            self.assertEqual(data["min_len"], 10)
+
+    def test_new_cli_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wordlist = Path(tmp) / "wl.txt"
+            result = run_cli("wordlist", "--name", "John", "--depth", "1",
+                             "--max", "12", "--out", str(wordlist), "--quiet")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(wordlist.read_text(encoding="utf-8").splitlines()), 12)
+
+            rules = Path(tmp) / "pw.rule"
+            result = run_cli("rules", "--out", str(rules))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("$1$2$3", rules.read_text(encoding="utf-8"))
+
+            result = run_cli("dork", "John Doe", "--city", "Dhaka", "--format", "json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)[0]["site"], "linkedin.com")
+
+            result = run_cli("strength", str(wordlist), "--format", "json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["lines"], 12)
+
+            result = run_cli("config", "--set", "timeout=3", "--set", "depth=3")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('"timeout": 3.0', result.stdout)
+
+            result = run_cli("--help")
+            self.assertEqual(result.returncode, 0)
+            self.assertIn(f"search {len(pw.PLATFORMS)} platforms", result.stdout)
+
+    def test_menu_has_recon_entry(self):
+        result = run_cli(stdin="8\n0\n0\n")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("OSINT recon", result.stdout)
+        self.assertIn("Breach check", result.stdout)
+
+
+class OutputPathTests(unittest.TestCase):
+    def test_default_download_dir_uses_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"PWFORGE_DOWNLOAD_DIR": tmp}):
+                self.assertEqual(pw.default_download_dir(), Path(tmp))
+
+    def test_default_download_dir_uses_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "rc"
+            target = Path(tmp) / "wordlists"
+            config.write_text(json.dumps({"download_dir": str(target)}),
+                              encoding="utf-8")
+            with patch.object(pw, "CONFIG_PATH", config), \
+                    patch.dict(os.environ, {"PWFORGE_DOWNLOAD_DIR": ""}):
+                self.assertEqual(pw.default_download_dir(), target)
+            self.assertTrue(target.is_dir())
+
+    def test_classic_default_saves_to_downloads(self):
+        result = run_cli("--name", "Downloader", "--words", "snowflake",
+                         "--max-output", "10")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        target = Path(TEST_ENV["PWFORGE_DOWNLOAD_DIR"]) / "downloader_passwords.txt"
+        self.assertTrue(target.is_file())
+        self.assertEqual(len(target.read_text(encoding="utf-8").splitlines()), 10)
+        self.assertIn(str(target.resolve()), result.stdout)
+
+    def test_streaming_default_saves_to_downloads(self):
+        result = run_cli("wordlist", "--name", "Streamtest", "--depth", "1",
+                         "--max", "10", "--quiet")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        target = Path(TEST_ENV["PWFORGE_DOWNLOAD_DIR"]) / "wordlist.txt"
+        self.assertTrue(target.is_file())
+        self.assertEqual(len(target.read_text(encoding="utf-8").splitlines()), 10)
+
+    def test_menu_default_saves_to_downloads(self):
+        result = run_cli(stdin="1\nMenu Person\n\n1\n\n0\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        target = Path(TEST_ENV["PWFORGE_DOWNLOAD_DIR"]) / "menu-person_passwords.txt"
+        self.assertTrue(target.is_file())
+        self.assertIn(str(target.resolve()), result.stdout)
+
+    def test_explicit_output_goes_where_asked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "custom.txt"
+            result = run_cli("--name", "Explicit", "--max-output", "5",
+                             "-o", str(target))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(target.is_file())
+            self.assertEqual(len(target.read_text(encoding="utf-8").splitlines()), 5)
+
+
+class HelpTests(unittest.TestCase):
+    def test_help_overview(self):
+        result = run_cli("help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("complete help", result.stdout)
+        self.assertIn("TOPICS", result.stdout)
+        self.assertIn("pwforge help all", result.stdout)
+        self.assertIn("legal", result.stdout)
+
+    def test_help_topics_and_aliases(self):
+        result = run_cli("help", "lab")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("guarded login testing", result.stdout)
+        self.assertIn("--i-own-this-target", result.stdout)
+
+        result = run_cli("help", "osint")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("OSINT recon overview", result.stdout)
+
+        result = run_cli("help", "nope")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Unknown help topic", result.stdout)
+
+    def test_help_lists_every_topic(self):
+        result = run_cli("help", "--list")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for topic in ("menu", "profile", "wordlist", "recon", "find", "info",
+                      "breach", "dork", "rules", "strength", "lab", "config",
+                      "tips", "legal"):
+            self.assertIn(topic, result.stdout)
+
+        result = run_cli("help", "all")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("WORDLIST", result.stdout)
+        self.assertIn("LEGAL", result.stdout)
+
+    def test_help_command_has_help(self):
+        result = run_cli("help", "--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Complete built-in manual", result.stdout)
+
+    def test_menu_has_help_entry(self):
+        result = run_cli(stdin="9\nlab\n0\n0\n")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("Help & usage", result.stdout)
+        self.assertIn("guarded login testing", result.stdout)
+
+
+class MenuWorkflowTests(unittest.TestCase):
+    def test_top_strongest_quick_start_without_profile(self):
+        result = run_cli(stdin="2\nJane Doe\n\n\n0\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Quick start", result.stdout)
+        self.assertIn("Top strongest", result.stdout)
+        self.assertIn("Checking", result.stdout)
+        self.assertIn("Built from", result.stdout)
+
+    def test_suggest_quick_start_without_profile(self):
+        result = run_cli(stdin="3\nJane Doe\n\n\n0\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Quick start", result.stdout)
+        self.assertIn("Suggest passwords", result.stdout)
+        self.assertIn("easy to remember", result.stdout)
+
+    def test_suggest_works_with_place_only_profile(self):
+        result = run_cli("--city", "Dhaka", "--recommend")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Dhaka", result.stdout)
+        self.assertNotIn("no words", result.stdout)
 
 
 class InstallTests(unittest.TestCase):

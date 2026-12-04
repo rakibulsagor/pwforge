@@ -15,7 +15,9 @@ One Python file. Install it once, then type `pwforge`.
 
 It turns facts about a client into password guesses, or into a few readable
 password ideas. A separate random mode makes passwords that are not based on
-the client at all.
+the client at all. It also includes OSINT recon: concurrent handle search across
+34 platforms, GitHub profile lookup, HIBP breach checks, dorks, and a guarded
+local-only lab mode.
 
 No dependencies beyond Python 3.9+.
 
@@ -72,6 +74,8 @@ Running `pwforge` with no arguments shows the banner and this menu:
     5  Check a password              · check
     6  Profiles                      · profiles
     7  Settings                      · set
+    8  OSINT recon (34 sites)        · recon
+    9  Help & usage                  · help
     0  Quit                          · q
 ```
 
@@ -81,7 +85,10 @@ Every screen uses the same rules:
 - The top line shows where you are: `Main > Settings`.
 - The banner is your header: current profile and current settings at a glance.
 - Type the number, or the short word (`gen`, `top`, `suggest`, `random`,
-  `check`, `profiles`, `set`, `edit`, `q`).
+  `check`, `profiles`, `set`, `edit`, `help`, `q`).
+- Type `9` or `h` anywhere in the main menu to open the built-in help browser.
+- If no profile is loaded, wordlist/top/suggest ask for a name first, so you can
+  try them immediately and save the details later.
 - The screen clears between steps, scrollback included. Add `--no-clear`
   (or set `PWFORGE_NO_CLEAR=1`) if you want to keep history.
 
@@ -89,13 +96,33 @@ Every screen uses the same rules:
 
 | Choice | What happens |
 |---|---|
-| Make a wordlist | Writes many guesses to a file: plain text, or JSON with scores |
+| Make a wordlist | Writes many guesses to `~/Downloads`: plain text, or JSON with scores |
 | Top strongest | Checks all guesses and shows only the best few |
 | Suggest passwords | Shows 10 readable passwords built from the client's words |
 | Random password | Letters/numbers/symbols, or a few random words — not personal |
 | Check a password | Scores one password as a number out of 100 |
 | Profiles | Save, open, edit, delete named clients |
 | Settings | Lengths, limits, defaults |
+| OSINT recon | Concurrent handle search, GitHub info, dorks, breach checks |
+| Help & usage | Full manual for every command, flag, config key, and safety rule |
+
+### Built-in help
+
+Everything is also explained inside the tool, so it works offline:
+
+```bash
+pwforge help              # overview and topic list
+pwforge help lab          # one focused topic
+pwforge help all          # every topic
+pwforge help --list       # topic names only
+pwforge find --help       # flags for one command
+```
+
+Topics: `menu`, `profile`, `settings`, `wordlist`, `recon`, `find`, `info`,
+`breach`, `dork`, `rules`, `strength`, `lab`, `config`, `tips`, `legal`.
+`osint` maps to `recon`; `hashcat` to `rules`. In the menu, choose `9` or type
+`h`, then enter a topic (`lab`, `recon`, `all`, ...) or `0` to go back.
+
 
 ## Profiles
 
@@ -154,7 +181,72 @@ pwforge --profile ~/clients/john.json -o john.txt
 }
 ```
 
-Command-line flags still win over the file.
+Recon defaults can live in the same file:
+
+```json
+{
+  "timeout": 10,
+  "threads": 12,
+  "cache_ttl": 24,
+  "depth": 2,
+  "wordlist_out": "wordlists/default.txt",
+  "find_out": "recon/find.json"
+}
+```
+
+`wordlist_out`, `find_out`, `info_out`, `breach_out`, and `dork_out` set default
+output paths; a shared `output` key works too. Set them with
+`pwforge config --set timeout=5 --set depth=3`. Command-line flags still win
+over the file.
+
+## Where password files are saved
+
+Generated password files are saved in `~/Downloads` by default. On this machine
+that is `/home/d4rkman/Downloads`. The menu shows the folder before asking for a
+file name. A bare name goes to Downloads; type a full path to use another folder.
+
+To use a different folder permanently:
+
+```bash
+pwforge config --set download_dir=/home/d4rkman/Documents/wordlists
+```
+
+This writes `"download_dir"` into `~/.pwforgerc`. You can also edit that file by
+hand:
+
+```json
+{
+  "download_dir": "/home/d4rkman/Documents/wordlists"
+}
+```
+
+For one command only, pass an output path:
+
+```bash
+pwforge --name John -o /home/d4rkman/Documents/wordlists/john.txt
+pwforge wordlist --name "John Doe" --out /home/d4rkman/Documents/wordlists/john.txt
+```
+
+Or override the folder with an environment variable:
+
+```bash
+PWFORGE_DOWNLOAD_DIR=/home/d4rkman/Desktop pwforge --name John
+```
+
+To print instead of writing a file:
+
+```bash
+pwforge --name John --stdout > /home/d4rkman/Documents/wordlists/john.txt
+```
+
+Precedence, highest first:
+
+1. `-o` / `--out`
+2. `wordlist_out` or shared `output` config key
+3. `download_dir` config key or `PWFORGE_DOWNLOAD_DIR`
+4. `~/Downloads`
+
+Use absolute paths in the config file when you want a fixed location.
 
 ## Command line
 
@@ -190,7 +282,7 @@ pwforge --profile john --format json -o john.json
 | `--check PASSWORD` | score one password and exit |
 | `--random chars\|words` | make unconnected random passwords |
 | `--format txt\|json\|hashcat` | plain text, JSON with scores, or hashcat-ready |
-| `-o`, `--output FILE` | where to write |
+| `-o`, `--output FILE` | where to write (default: `~/Downloads/...`) |
 | `--stdout` | print instead of writing a file |
 | `--top N` | keep only the N strongest |
 | `--min-score N` | drop guesses below this score |
@@ -208,6 +300,45 @@ pwforge --profile john --format json -o john.json
 
 `hashcat` output is the same as plain text: one password per line, no spaces,
 no duplicates, so `hashcat -a 0` or `john --wordlist` can read it directly.
+
+## OSINT recon
+
+The recon commands probe public pages and APIs. They never attempt logins.
+
+```bash
+pwforge find johndoe --format json -o johndoe.json
+pwforge find "John Doe" --variants --only-found
+pwforge find --from handles.txt --threads 20 --timeout 5
+pwforge info johndoe --format md -o github.md
+pwforge breach password hunter2 --stdin < candidates.txt
+pwforge dork "John Doe" --city Dhaka --engine duckduckgo
+pwforge wordlist --name "John Doe" --year 1995 --depth 3 --rules-out leet.rule
+pwforge strength wordlist.txt --format json
+pwforge rules -o suffixes.rule
+pwforge config --set timeout=5 --set depth=3
+```
+
+`find` checks 34 platforms concurrently. Instagram, Facebook, Threads, Spotify,
+and Twitch often answer with `blocked`/`unknown` instead of a clean 404. Tumblr
+and WordPress are subdomain-style, so a miss is a DNS failure (`code` is empty),
+not a 404. Treat every status as a weak signal and verify hits yourself.
+
+`breach` uses the HaveIBeenPwned Pwned-Passwords range API with k-anonymity:
+only the first five SHA-1 characters are sent, never the password. A hit means
+the candidate is already in a public breach corpus and should not be reused.
+
+`lab` is the only mode that submits login forms, and it refuses anything that
+does not resolve to loopback. Add `--allow-private` for a lab VM on a private
+network, and `--i-own-this-target` to acknowledge authorization:
+
+```bash
+pwforge lab --url http://127.0.0.1/dvwa/login.php --user admin \
+    --wordlist candidates.txt --success-text "Logout" --i-own-this-target
+```
+
+Recon results are cached in `~/.pwforge/recon-cache.json` for 24 hours. Override
+with `--cache-ttl HOURS` or `--no-cache`. `--format` accepts `txt`, `json`, `csv`,
+and `md` for `find`, `info`, `breach`, and `dork`.
 
 ## What the wordlist contains
 
@@ -281,6 +412,7 @@ menu, and the tool is already long. Ask and it can be added as
 python3 -m unittest discover -s tests -v
 ```
 
-53 tests: dates, word variants, profiles, config, wordlist limits, scoring,
-suggestions, random mode, clipboard fallback, CLI, menu navigation and the
-installer.
+78 tests: dates, word variants, profiles, config, wordlist limits, scoring,
+suggestions, quick-start menu flows, random mode, clipboard fallback, default
+Download output paths, OSINT recon, caching, lab target guards, help topics,
+CLI, menu navigation and the installer.
